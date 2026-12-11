@@ -9,6 +9,51 @@ local addon = private.addon
 ---@type detailsframework
 local detailsFramework = DetailsFramework
 
+-- PATCH (12.1.7): specIconID from C_DamageMeter is always a secret value now.
+-- Resolve the spec icon through the group units instead (GUID -> unit -> specId -> icon).
+local function ResolveSpecIcon(guid, specIcon)
+    if not (issecretvalue and issecretvalue(specIcon)) then
+        return specIcon
+    end
+    if not guid or issecretvalue(guid) then
+        return 0
+    end
+
+    local units = {"player", "party1", "party2", "party3", "party4"}
+    for _, unit in ipairs(units) do
+        local unitGUID = UnitGUID(unit)
+        if unitGUID and not issecretvalue(unitGUID) and unitGUID == guid then
+            local specId
+            if unit == "player" then
+                local specIndex = GetSpecialization()
+                specId = specIndex and GetSpecializationInfo(specIndex)
+            else
+                specId = GetInspectSpecialization(unit)
+            end
+            if specId and not issecretvalue(specId) and specId > 0 then
+                local _, _, _, icon = GetSpecializationInfoByID(specId)
+                if icon and not issecretvalue(icon) then
+                    return icon
+                end
+            end
+            break
+        end
+    end
+
+    --fallback: Details! spec cache
+    if Details and Details.cached_specs then
+        local specId = Details.cached_specs[guid]
+        if specId and not issecretvalue(specId) and specId > 0 then
+            local _, _, _, icon = GetSpecializationInfoByID(specId)
+            if icon and not issecretvalue(icon) then
+                return icon
+            end
+        end
+    end
+
+    return 0
+end
+
 private.Segments = {
     serverTicker = nil,
 
@@ -116,6 +161,7 @@ private.Segments = {
 		local deathTimeString = minutes .. "m " .. seconds .. "s"
 		local deathEvents = {}
 
+        if issecretvalue and issecretvalue(specIcon) then specIcon = 0 end -- PATCH (12.1.7)
         local specInfo = detailsFramework:GetSpecInfoFromSpecIcon(specIcon)
         if not specInfo then
             if specIcon == 7455386 then
@@ -461,6 +507,7 @@ private.Segments = {
             for i = 1, #damageActorList do
                 local thisActor = damageActorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     local actorName = thisActor.name
                     local actorSerial = thisActor.sourceGUID
                     local totalAmount = thisActor.totalAmount
@@ -499,6 +546,7 @@ private.Segments = {
             for i = 1, #actorList do
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     local actor = damageContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
                     actor.nome = thisActor.name
                     actor.damage_taken = thisActor.totalAmount
@@ -519,6 +567,7 @@ private.Segments = {
             for i = 1, #actorList do
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     local actor = damageContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
                     actor.nome = thisActor.name
                     actor.damage_taken_avoidable = thisActor.totalAmount
@@ -546,6 +595,7 @@ private.Segments = {
             for i = 1, #actorList do
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     local actor = healingContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
                     actor.nome = thisActor.name
                     actor.total = thisActor.totalAmount
@@ -577,6 +627,7 @@ private.Segments = {
                 ---@type damagemeter_combat_source
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     ---@type actorheal
                     local actor = healingContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
 
@@ -598,6 +649,7 @@ private.Segments = {
                 ---@type damagemeter_combat_source
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     ---@type actorutility
                     local actor = utilityContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
 
@@ -634,6 +686,7 @@ private.Segments = {
                 ---@type damagemeter_combat_source
                 local thisActor = actorList[i]
                 if thisActor.sourceGUID and thisActor.specIconID then
+                    thisActor.specIconID = ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID) -- PATCH (12.1.7)
                     ---@type actorutility
                     local actor = utilityContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
                     actor.dispell_targets = {}
@@ -669,7 +722,7 @@ private.Segments = {
                 local thisActor = actorList[i]
                 local hasDeathRecap, events, maxHealth, link = private.Segments.GetRecapInfo(thisActor.deathRecapID)
                 if hasDeathRecap then
-                    local deathLog = private.Segments.CreateDeathLogTable(thisActor.name, thisActor.classFilename, thisActor.specIconID, events, maxHealth)
+                    local deathLog = private.Segments.CreateDeathLogTable(thisActor.name, thisActor.classFilename, ResolveSpecIcon(thisActor.sourceGUID, thisActor.specIconID), events, maxHealth) -- PATCH (12.1.7)
                     table.insert(currentCombat.last_events_tables, #currentCombat.last_events_tables+1, deathLog)
                 end
             end
