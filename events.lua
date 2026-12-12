@@ -165,11 +165,8 @@ function addon.InitializeEvents()
 
         if detailsFramework.IsAddonApocalypseWow() then
             C_Timer.After(2, function()
-                if not private.Segments.IsServerInCombat() then
-                    private.Segments.CreateOBFS() -- <- entry point
-                else
-                    private.Segments.WaitServerDropCombat() --calls CreateOBFS after combat ends
-                end
+                --calls CreateOBFS once combat ended and the names and spec icons are readable
+                private.Segments.WaitServerDropCombat() -- <- entry point
             end)
         end
     end

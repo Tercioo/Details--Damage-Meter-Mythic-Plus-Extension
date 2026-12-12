@@ -42,7 +42,15 @@
 ---@field GetAllCombatTypes fun() : table[]
 ---@field GetActorSpells fun(damageMeterType:number, sourceGUID:string) : table
 ---@field IsServerInCombat fun() : boolean
+---@field HasSecretValues fun() : boolean
 ---@field WaitServerDropCombat fun()
+
+---@class segmentsourceidentity : table who a damage meter source is, with secret values already looked up
+---@field guid string? only nil on death rows
+---@field name string
+---@field class string?
+---@field specIcon number 0 when unknown
+---@field specId number 0 when unknown
 
 ---@class profile : table
 ---@field has_last_run boolean whether or not there's a last run. This run will be cleared when the next one starts.

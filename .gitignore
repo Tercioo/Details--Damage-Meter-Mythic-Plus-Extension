@@ -11,3 +11,4 @@ detailsdef/Libs/DF/definitions.lua
 *.md
 libs/DF/_lua_fns.txt
 *.bak
+/scripts

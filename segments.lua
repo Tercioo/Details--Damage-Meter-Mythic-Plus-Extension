@@ -9,6 +9,201 @@ local addon = private.addon
 ---@type detailsframework
 local detailsFramework = DetailsFramework
 
+--constants
+--after the totals are readable, how many seconds to wait for names and spec icons before building the run anyway
+local MAX_WAIT_FOR_SECRET_VALUES = 10
+local GROUP_UNITS = {"player", "party1", "party2", "party3", "party4"}
+--the devourer demon hunter spec (1480) has two icons, swapping between them is a fallback for framework versions that only know one
+local SPEC_ICON_PAIR_A = 7455385
+local SPEC_ICON_PAIR_B = 7455386
+
+---is secret value?
+---@param value any
+---@param fallback any
+---@return any
+local readValue = function(value, fallback)
+    if issecretvalue(value) then
+        return fallback
+    end
+
+    if value == nil then
+        return fallback
+    end
+
+    return value
+end
+
+---returns the group unit id of a player guid, nil when the player isn't in the group anymore
+---@param guid string
+---@return string?
+local getGroupUnitFromGUID = function(guid)
+    for index, unitId in ipairs(GROUP_UNITS) do
+        local unitGUID = readValue(UnitGUID(unitId), nil)
+        if unitGUID == guid then
+            return unitId
+        end
+    end
+end
+
+---returns the spec id of a spec icon, nil when the icon is secret or unknown
+---@param specIcon any
+---@return number?
+local getSpecIdFromIcon = function(specIcon)
+    specIcon = readValue(specIcon, nil)
+    if not specIcon then
+        return
+    end
+
+    local specInfo = detailsFramework:GetSpecInfoFromSpecIcon(specIcon)
+    if not specInfo then
+        if specIcon == SPEC_ICON_PAIR_B then
+            specInfo = detailsFramework:GetSpecInfoFromSpecIcon(SPEC_ICON_PAIR_A)
+
+        elseif specIcon == SPEC_ICON_PAIR_A then
+            specInfo = detailsFramework:GetSpecInfoFromSpecIcon(SPEC_ICON_PAIR_B)
+        end
+    end
+
+    if specInfo then
+        return specInfo.specId
+    end
+end
+
+---returns the spec id of a player from the spec cache or from the group unit, nil when unknown
+---@param guid string
+---@return number?
+local getSpecIdFromGUID = function(guid)
+    local specId = readValue(private.Details:GetSpecFromSerial(guid), 0)
+    if specId > 0 then
+        return specId
+    end
+
+    local unitId = getGroupUnitFromGUID(guid)
+    if unitId == "player" then
+        local specIndex = C_SpecializationInfo.GetSpecialization()
+        if specIndex then
+            specId = C_SpecializationInfo.GetSpecializationInfo(specIndex)
+        end
+
+    elseif unitId then
+        specId = GetInspectSpecialization(unitId)
+    end
+
+    specId = readValue(specId, 0)
+    if specId > 0 then
+        return specId
+    end
+end
+
+---reads who a damage meter source is, values the game keeps secret are looked up from the group or the spec cache
+---returns nil when the source isn't a player or when the player can't be identified, that row is then skipped
+---death rows only need a name, like before this change
+---@param source damagemeter_combat_source
+---@param isDeathRow boolean?
+---@return segmentsourceidentity?
+local readSourceIdentity = function(source, isDeathRow)
+    local guid = readValue(source.sourceGUID, nil)
+    local specIcon = source.specIconID
+
+    --meter rows need a player id, and sources without a spec icon aren't players
+    local isMissingPlayerData = not guid or not specIcon
+    if not isDeathRow and isMissingPlayerData then
+        return
+    end
+
+    local name = source.name
+    if issecretvalue(name) then
+        name = nil
+        if guid then
+            local unitId = getGroupUnitFromGUID(guid)
+            if unitId then
+                name = readValue(private.Details:GetFullName(unitId), nil)
+            end
+        end
+    end
+
+    if not name then
+        return
+    end
+
+    local class = source.classFilename
+    if issecretvalue(class) then
+        class = "UNKNOW"
+        if guid then
+            local englishClass = select(2, GetPlayerInfoByGUID(guid))
+            class = readValue(englishClass, "UNKNOW")
+        end
+    end
+
+    local specId = getSpecIdFromIcon(specIcon)
+    specIcon = readValue(specIcon, nil)
+    if not specId and guid then
+        specId = getSpecIdFromGUID(guid)
+        if specId and not specIcon then
+            specIcon = readValue(select(4, GetSpecializationInfoByID(specId)), nil)
+        end
+    end
+
+    --zero means unknown, the scoreboard expects a number
+    if not specIcon then
+        specIcon = 0
+    end
+
+    if not specId then
+        specId = 0
+    end
+
+    ---@type segmentsourceidentity
+    local identity = {
+        guid = guid,
+        name = name,
+        class = class,
+        specIcon = specIcon,
+        specId = specId,
+    }
+    return identity
+end
+
+---returns the sources of a damage meter type, an empty list when the game has no session of that type
+---@param segments table[]
+---@param index number
+---@return damagemeter_combat_source[]
+local getSources = function(segments, index)
+    local segment = segments[index]
+    if not segment then
+        return {}
+    end
+
+    return segment.combatSources
+end
+
+---builds one row of the run, an error only loses that row instead of the whole run
+---@param rowFunction fun(source: damagemeter_combat_source)
+---@param source damagemeter_combat_source
+local buildRowProtected = function(rowFunction, source)
+    local isOkay, errorText = pcall(rowFunction, source)
+    if not isOkay then
+        private.log("CreateOBFS skipped a row: ", errorText)
+    end
+end
+
+---copies the spells of a player into a spell container, spells with a secret id are skipped
+---@param damageMeterType number
+---@param guid string
+---@param spellContainer table
+local copySpells = function(damageMeterType, guid, spellContainer)
+    local spells = private.Segments.GetActorSpells(damageMeterType, guid)
+    for index, thisSpell in ipairs(spells.combatSpells) do
+        local spellId = readValue(thisSpell.spellID, nil)
+        if spellId then
+            local spellTable = spellContainer:GetOrCreateSpell(spellId)
+            spellTable.total = readValue(thisSpell.totalAmount, 0)
+            spellTable.id = spellId
+            spellTable.counter = 1
+        end
+    end
+end
+
 private.Segments = {
     serverTicker = nil,
 
@@ -38,14 +233,52 @@ private.Segments = {
         return false
     end,
 
+    --true when a player id, name, class, spec icon or amount used to build the run is still secret by the game
+    HasSecretValues = function()
+        local segments = private.Segments.GetAllCombatTypes()
+        for segmentIndex, segment in ipairs(segments) do
+            for sourceIndex, source in ipairs(segment.combatSources) do
+                local isGUIDSecret = issecretvalue(source.sourceGUID)
+                local isNameSecret = issecretvalue(source.name)
+                local isClassSecret = issecretvalue(source.classFilename)
+                local isSpecIconSecret = issecretvalue(source.specIconID)
+                local isAmountSecret = issecretvalue(source.totalAmount)
+                if isGUIDSecret or isNameSecret or isClassSecret or isSpecIconSecret or isAmountSecret then
+                    return true
+                end
+            end
+        end
+
+        return false
+    end,
+
+    --calls CreateOBFS once the game ended combat and the values used to build the run are readable
     WaitServerDropCombat = function()
         if not private.Segments.serverTicker then
+            --when the totals first became readable
+            local readableSince
             private.Segments.serverTicker = C_Timer.NewTicker(0.1, function()
-                if not private.Segments.IsServerInCombat() then
-                    private.Segments.serverTicker:Cancel()
-                    private.Segments.serverTicker = nil
-                    private.Segments.CreateOBFS()
+                if private.Segments.IsServerInCombat() then
+                    return
                 end
+
+                if not readableSince then
+                    readableSince = GetTime()
+                end
+
+                --names and spec icons can stay secret after the totals are readable, give them a few seconds
+                if private.Segments.HasSecretValues() then
+                    local secondsWaited = GetTime() - readableSince
+                    if secondsWaited < MAX_WAIT_FOR_SECRET_VALUES then
+                        return
+                    end
+
+                    private.log("CreateOBFS: some values are still secret, building the run anyway.")
+                end
+
+                private.Segments.serverTicker:Cancel()
+                private.Segments.serverTicker = nil
+                private.Segments.CreateOBFS()
             end)
         end
     end,
@@ -109,25 +342,23 @@ private.Segments = {
         return playerName, playerClass, deathTime, deathCombatTime, deathTimeString, playerMaxHealth, deathEvents, lastCooldown, spec
     end,
 
-	CreateDeathLogTable = function(actorName, actorClass, specIcon, deathRecap, maxHealth)
+	--specId is optional, when given it is used instead of looking up the spec from the icon
+	--values the game keeps secret are replaced with empty ones, they can't be compared or saved
+	CreateDeathLogTable = function(actorName, actorClass, specIcon, deathRecap, maxHealth, specId)
 		local firstEvent = deathRecap[1] or {timestamp = time()}
-		local timeOfDeath = firstEvent.timestamp
+		local timeOfDeath = readValue(firstEvent.timestamp, time())
 		local minutes, seconds = floor(timeOfDeath/60), floor(timeOfDeath%60)
 		local deathTimeString = minutes .. "m " .. seconds .. "s"
 		local deathEvents = {}
+		maxHealth = readValue(maxHealth, 0)
 
-        local specInfo = detailsFramework:GetSpecInfoFromSpecIcon(specIcon)
-        if not specInfo then
-            if specIcon == 7455386 then
-                specInfo = detailsFramework:GetSpecInfoFromSpecIcon(7455385)
-            elseif specIcon == 7455385 then
-                specInfo = detailsFramework:GetSpecInfoFromSpecIcon(7455386)
-            end
-        end
+		if not specId or specId == 0 then
+			specId = getSpecIdFromIcon(specIcon)
+		end
 
 		local deathLog = {
 			deathEvents, --1
-			firstEvent.timestamp, --2
+			timeOfDeath, --2
 			actorName, --3
 			actorClass, --4
 			maxHealth, --5
@@ -135,24 +366,30 @@ private.Segments = {
 			["dead"] = true,
 			["last_cooldown"] = nil,
 			["dead_at"] = timeOfDeath,
-			["spec"] = specInfo and specInfo.specId or nil,
+			["spec"] = specId,
 		}
 
 		for i = 1, #deathRecap do
 			local deathEvent = deathRecap[i]
+			local currentHealth = readValue(deathEvent.currentHP, 0)
+			local healthPercent = 0
+			if maxHealth > 0 then
+				healthPercent = currentHealth / maxHealth
+			end
+
 			deathEvents[#deathEvents+1] = {
-				deathEvent.event, --evType
-				deathEvent.spellId, --spellId
-				deathEvent.amount, --amount
-				deathEvent.timestamp, --eventTime
-				deathEvent.currentHP / maxHealth, --heathPercent
-				deathEvent.sourceName, --sourceName
-				deathEvent.absorbed, --absorbed
-				deathEvent.spellSchool, --spellSchool
+				readValue(deathEvent.event, nil), --evType
+				readValue(deathEvent.spellId, 0), --spellId
+				readValue(deathEvent.amount, 0), --amount
+				readValue(deathEvent.timestamp, timeOfDeath), --eventTime
+				healthPercent, --heathPercent
+				readValue(deathEvent.sourceName, ""), --sourceName
+				readValue(deathEvent.absorbed, 0), --absorbed
+				readValue(deathEvent.spellSchool, 0), --spellSchool
 				0, --deathEvent.friendlyFire, --friendlyFire
-				deathEvent.overkill, --overkill
-				deathEvent.critical, --criticalHit
-				deathEvent.crushing --crushing
+				readValue(deathEvent.overkill, -1), --overkill
+				readValue(deathEvent.critical, false), --criticalHit
+				readValue(deathEvent.crushing, false) --crushing
 			}
 		end
 
@@ -443,236 +680,226 @@ private.Segments = {
         return result
     end,
 
+    --builds the run from the game's damage meter and hands it to the scoreboard
     CreateOBFS = function()
         ---@type combat
         local currentCombat = private.Segments.CreateDetailsCombat()
         local segments = private.Segments.GetAllCombatTypes()
-        local damageContainer, healingContainer, utilityContainer
-        local tempo = segments[1].durationSeconds
+
+        --the run duration is used when the game keeps the combat time secret
+        local lastRunData = addon.profile.last_run_data
+        local runDuration = lastRunData.end_time - lastRunData.start_time
+        local tempo = readValue(segments[1].durationSeconds, runDuration)
         currentCombat.combatTime = tempo
         currentCombat.combatId = math.random(10000, 500000)
 
-        do
-            local damageActorList = private.Segments.GetCombatActors(segments[1])
-            damageContainer = currentCombat:GetContainer(1)
-            healingContainer = currentCombat:GetContainer(2)
-            utilityContainer = currentCombat:GetContainer(4)
+        local damageContainer = currentCombat:GetContainer(1)
+        local healingContainer = currentCombat:GetContainer(2)
+        local utilityContainer = currentCombat:GetContainer(4)
 
-            for i = 1, #damageActorList do
-                local thisActor = damageActorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    local actorName = thisActor.name
-                    local actorSerial = thisActor.sourceGUID
-                    local totalAmount = thisActor.totalAmount
-                    local class = thisActor.classFilename
-                    local icon = thisActor.specIconID
+        --every row reads the player with readSourceIdentity and every amount with readValue,
+        --so secret values never reach a table key or a comparison
+        --every row is protected, an error in one row loses that row and the run is still saved
 
-                    local actor = damageContainer:GetOrCreateActor(actorSerial, actorName, 0x512, true, tempo)
-                    actor.nome = actorName
-                    actor.total = totalAmount
-                    actor.classe = class
-                    actor.last_dps = thisActor.amountPerSecond
-                    actor.specIcon = icon
-                    actor.serial = actorSerial
-                    actor.grupo = true
-                    local specInfo = detailsFramework:GetSpecInfoFromSpecIcon(thisActor.specIconID)
-                    actor.spec = specInfo and specInfo.specId or 0
-
-                    currentCombat.totals[1] = currentCombat.totals[1] + totalAmount
-                    currentCombat.totals_grupo[1] = currentCombat.totals_grupo[1] + totalAmount
-
-                    --spells
-                    local spells = private.Segments.GetActorSpells(Enum.DamageMeterType.DamageDone, thisActor.sourceGUID)
-                    for j = 1, #spells.combatSpells do
-                        local thisSpell = spells.combatSpells[j]
-                        local spellTable = actor.spells:GetOrCreateSpell(thisSpell.spellID)
-                        spellTable.total = thisSpell.totalAmount
-                        spellTable.id = thisSpell.spellID
-                        spellTable.counter = 1
-                    end
+        --damage done
+        for index, source in ipairs(getSources(segments, 1)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                local totalAmount = readValue(thisActor.totalAmount, 0)
+                local actor = damageContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.nome = identity.name
+                actor.total = totalAmount
+                actor.classe = identity.class
+                actor.last_dps = readValue(thisActor.amountPerSecond, 0)
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+                actor.spec = identity.specId
+
+                currentCombat.totals[1] = currentCombat.totals[1] + totalAmount
+                currentCombat.totals_grupo[1] = currentCombat.totals_grupo[1] + totalAmount
+
+                copySpells(Enum.DamageMeterType.DamageDone, identity.guid, actor.spells)
+            end, source)
         end
 
-        do
-            local actorList = segments[8].combatSources
-            for i = 1, #actorList do
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    local actor = damageContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-                    actor.nome = thisActor.name
-                    actor.damage_taken = thisActor.totalAmount
-                    actor.damage_taken_ps = thisActor.amountPerSecond
-                    actor.classe = thisActor.classFilename
-                    actor.last_dps = actor.last_dps
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
-
-                    --actor damage taken to fill actor.damage_from
+        --damage taken
+        for index, source in ipairs(getSources(segments, 8)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                local actor = damageContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.nome = identity.name
+                actor.damage_taken = readValue(thisActor.totalAmount, 0)
+                actor.damage_taken_ps = readValue(thisActor.amountPerSecond, 0)
+                actor.classe = identity.class
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+
+                --the damage done row may have set the spec already
+                if not actor.spec then
+                    actor.spec = identity.specId
+                end
+
+                --actor damage taken to fill actor.damage_from
+            end, source)
         end
 
-        do
-            local actorList = segments[9].combatSources --avoidable damage taken
-            for i = 1, #actorList do
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    local actor = damageContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-                    actor.nome = thisActor.name
-                    actor.damage_taken_avoidable = thisActor.totalAmount
-                    actor.damage_taken_ps_avoidable = thisActor.amountPerSecond
-                    actor.classe = thisActor.classFilename
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
-
-                    --spells
-                    local spells = private.Segments.GetActorSpells(Enum.DamageMeterType.AvoidableDamageTaken, thisActor.sourceGUID)
-                    for j = 1, #spells.combatSpells do
-                        local thisSpell = spells.combatSpells[j]
-                        local spellTable = actor.spells_damage_avoidable:GetOrCreateSpell(thisSpell.spellID)
-                        spellTable.total = thisSpell.totalAmount
-                        spellTable.id = thisSpell.spellID
-                        spellTable.counter = 1
-                    end
+        --avoidable damage taken
+        for index, source in ipairs(getSources(segments, 9)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                local actor = damageContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.nome = identity.name
+                actor.damage_taken_avoidable = readValue(thisActor.totalAmount, 0)
+                actor.damage_taken_ps_avoidable = readValue(thisActor.amountPerSecond, 0)
+                actor.classe = identity.class
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+
+                --the damage done row may have set the spec already
+                if not actor.spec then
+                    actor.spec = identity.specId
+                end
+
+                copySpells(Enum.DamageMeterType.AvoidableDamageTaken, identity.guid, actor.spells_damage_avoidable)
+            end, source)
         end
 
-        do
-            local actorList = segments[3].combatSources
-            for i = 1, #actorList do
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    local actor = healingContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-                    actor.nome = thisActor.name
-                    actor.total = thisActor.totalAmount
-                    actor.classe = thisActor.classFilename
-                    actor.last_hps = thisActor.amountPerSecond
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
-
-                    currentCombat.totals[2] = currentCombat.totals[2] + thisActor.totalAmount
-                    currentCombat.totals_grupo[2] = currentCombat.totals_grupo[2] + thisActor.totalAmount
-
-                    --spells
-                    local spells = private.Segments.GetActorSpells(Enum.DamageMeterType.HealingDone, thisActor.sourceGUID)
-                    for j = 1, #spells.combatSpells do
-                        local thisSpell = spells.combatSpells[j]
-                        local spellTable = actor.spells:GetOrCreateSpell(thisSpell.spellID)
-                        spellTable.total = thisSpell.totalAmount
-                        spellTable.id = thisSpell.spellID
-                        spellTable.counter = 1
-                    end
+        --healing done
+        for index, source in ipairs(getSources(segments, 3)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                local totalAmount = readValue(thisActor.totalAmount, 0)
+                local actor = healingContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.nome = identity.name
+                actor.total = totalAmount
+                actor.classe = identity.class
+                actor.last_hps = readValue(thisActor.amountPerSecond, 0)
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+
+                currentCombat.totals[2] = currentCombat.totals[2] + totalAmount
+                currentCombat.totals_grupo[2] = currentCombat.totals_grupo[2] + totalAmount
+
+                copySpells(Enum.DamageMeterType.HealingDone, identity.guid, actor.spells)
+            end, source)
         end
 
-        do
-            local actorList = segments[5].combatSources
-            for i = 1, #actorList do
-                ---@type damagemeter_combat_source
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    ---@type actorheal
-                    local actor = healingContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-
-                    actor.nome = thisActor.name
-                    actor.totalabsorb = thisActor.totalAmount
-                    actor.totalabsorb_ps = thisActor.amountPerSecond
-                    actor.classe = thisActor.classFilename
-                    actor.last_hps = actor.last_hps
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
+        --absorbs
+        for index, source in ipairs(getSources(segments, 5)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                ---@type actorheal
+                local actor = healingContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.nome = identity.name
+                actor.totalabsorb = readValue(thisActor.totalAmount, 0)
+                actor.totalabsorb_ps = readValue(thisActor.amountPerSecond, 0)
+                actor.classe = identity.class
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+            end, source)
         end
 
-        do
-            local actorList = segments[6].combatSources
-            for i = 1, #actorList do
-                ---@type damagemeter_combat_source
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    ---@type actorutility
-                    local actor = utilityContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-
-                    actor.interrupt_cast_overlap = 0
-                    actor.interrupt_targets = {}
-                    actor.interrompeu_oque = {}
-
-                    actor.nome = thisActor.name
-                    actor.interrupt = thisActor.totalAmount
-                    actor.classe = thisActor.classFilename
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
-
-                    currentCombat.totals[4].interrupt = currentCombat.totals[4].interrupt + 1
-                    currentCombat.totals_grupo[4].interrupt = currentCombat.totals_grupo[4].interrupt + 1
-
-                    --spells
-                    local spells = private.Segments.GetActorSpells(Enum.DamageMeterType.Interrupts, thisActor.sourceGUID)
-                    for j = 1, #spells.combatSpells do
-                        local thisSpell = spells.combatSpells[j]
-                        local spellTable = actor.interrupt_spells:GetOrCreateSpell(thisSpell.spellID)
-                        spellTable.total = thisSpell.totalAmount
-                        spellTable.id = thisSpell.spellID
-                        spellTable.counter = 1
-                    end
+        --interrupts
+        for index, source in ipairs(getSources(segments, 6)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                ---@type actorutility
+                local actor = utilityContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.interrupt_cast_overlap = 0
+                actor.interrupt_targets = {}
+                actor.interrompeu_oque = {}
+
+                actor.nome = identity.name
+                actor.interrupt = readValue(thisActor.totalAmount, 0)
+                actor.classe = identity.class
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+
+                currentCombat.totals[4].interrupt = currentCombat.totals[4].interrupt + 1
+                currentCombat.totals_grupo[4].interrupt = currentCombat.totals_grupo[4].interrupt + 1
+
+                copySpells(Enum.DamageMeterType.Interrupts, identity.guid, actor.interrupt_spells)
+            end, source)
         end
 
-        do
-            local actorList = segments[7].combatSources
-            for i = 1, #actorList do
-                ---@type damagemeter_combat_source
-                local thisActor = actorList[i]
-                if thisActor.sourceGUID and thisActor.specIconID then
-                    ---@type actorutility
-                    local actor = utilityContainer:GetOrCreateActor(thisActor.sourceGUID, thisActor.name, 0x512, true, tempo)
-                    actor.dispell_targets = {}
-                    actor.dispell_oque = {}
-
-                    actor.nome = thisActor.name
-                    actor.dispell = thisActor.totalAmount
-                    actor.classe = thisActor.classFilename
-                    actor.specIcon = thisActor.specIconID
-                    actor.serial = thisActor.sourceGUID
-                    actor.grupo = true
-
-                    currentCombat.totals[4].dispell = currentCombat.totals[4].dispell + 1
-                    currentCombat.totals_grupo[4].dispell = currentCombat.totals_grupo[4].dispell + 1
-
-                    --spells
-                    local spells = private.Segments.GetActorSpells(Enum.DamageMeterType.Dispels, thisActor.sourceGUID)
-                    for j = 1, #spells.combatSpells do
-                        local thisSpell = spells.combatSpells[j]
-                        local spellTable = actor.dispell_spells:GetOrCreateSpell(thisSpell.spellID)
-                        spellTable.total = thisSpell.totalAmount
-                        spellTable.id = thisSpell.spellID
-                        spellTable.counter = 1
-                    end
+        --dispels
+        for index, source in ipairs(getSources(segments, 7)) do
+            buildRowProtected(function(thisActor)
+                local identity = readSourceIdentity(thisActor)
+                if not identity then
+                    return
                 end
-            end
+
+                ---@type actorutility
+                local actor = utilityContainer:GetOrCreateActor(identity.guid, identity.name, 0x512, true, tempo)
+                actor.dispell_targets = {}
+                actor.dispell_oque = {}
+
+                actor.nome = identity.name
+                actor.dispell = readValue(thisActor.totalAmount, 0)
+                actor.classe = identity.class
+                actor.specIcon = identity.specIcon
+                actor.serial = identity.guid
+                actor.grupo = true
+
+                currentCombat.totals[4].dispell = currentCombat.totals[4].dispell + 1
+                currentCombat.totals_grupo[4].dispell = currentCombat.totals_grupo[4].dispell + 1
+
+                copySpells(Enum.DamageMeterType.Dispels, identity.guid, actor.dispell_spells)
+            end, source)
         end
 
-        do
-            local actorList = segments[10].combatSources
-            for i = 1, #actorList do
-                ---@type damagemeter_combat_source
-                local thisActor = actorList[i]
-                local hasDeathRecap, events, maxHealth, link = private.Segments.GetRecapInfo(thisActor.deathRecapID)
-                if hasDeathRecap then
-                    local deathLog = private.Segments.CreateDeathLogTable(thisActor.name, thisActor.classFilename, thisActor.specIconID, events, maxHealth)
-                    table.insert(currentCombat.last_events_tables, #currentCombat.last_events_tables+1, deathLog)
+        --deaths
+        for index, source in ipairs(getSources(segments, 10)) do
+            buildRowProtected(function(thisActor)
+                local deathRecapId = readValue(thisActor.deathRecapID, nil)
+                if not deathRecapId then
+                    return
                 end
-            end
+
+                local hasDeathRecap, events, maxHealth = private.Segments.GetRecapInfo(deathRecapId)
+                if not hasDeathRecap then
+                    return
+                end
+
+                local identity = readSourceIdentity(thisActor, true)
+                if not identity then
+                    return
+                end
+
+                local deathLog = private.Segments.CreateDeathLogTable(identity.name, identity.class, identity.specIcon, events, maxHealth, identity.specId)
+                table.insert(currentCombat.last_events_tables, deathLog)
+            end, source)
         end
 
         --tempo
