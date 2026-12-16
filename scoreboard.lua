@@ -203,6 +203,11 @@ function addon.OpenScoreBoardAtEnd()
             addon.OnMythicPlusOverallReady()
         end
     end
+    if (not addon.profile.has_last_run and addon.runBuildPending) then
+        --the loot window closed before the run was built, open it as soon as it is ready
+        addon.openScoreboardWhenRunReady = true
+        return
+    end
     if (not addon.profile.has_last_run) then
         private.log("No last run found while trying to open the scoreboard.")
         return

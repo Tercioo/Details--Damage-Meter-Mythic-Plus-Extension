@@ -89,8 +89,10 @@ function addon.InitializeEvents()
             if (runInfo) then
                 addon.SetSelectedRunIndex(1)
                 addon.profile.has_last_run = true
+                addon.runBuildPending = nil
 
-                if (addon.profile.when_to_automatically_open_scoreboard == "COMBAT_MYTHICPLUS_OVERALL_READY") then
+                if (addon.profile.when_to_automatically_open_scoreboard == "COMBAT_MYTHICPLUS_OVERALL_READY" or addon.openScoreboardWhenRunReady) then
+                    addon.openScoreboardWhenRunReady = nil
                     addon.OpenScoreBoardAtEnd()
                 end
 
@@ -98,6 +100,7 @@ function addon.InitializeEvents()
             end
         end)
 
+        addon.runBuildPending = nil
         if (not okay) then
             private.log("Error on CreateRunInfo(): ", errorText)
         end
@@ -125,6 +128,8 @@ function addon.InitializeEvents()
         end)
 
         addon.profile.has_last_run = false
+        addon.runBuildPending = nil
+        addon.openScoreboardWhenRunReady = nil
         addon.profile.is_run_ongoing = true
         addon.profile.last_run_data.reloaded = false
         addon.profile.last_run_data.start_time = time()
@@ -164,6 +169,7 @@ function addon.InitializeEvents()
         addon.StopParser()
 
         if detailsFramework.IsAddonApocalypseWow() then
+            addon.runBuildPending = true --the run is built a few seconds from now
             C_Timer.After(2, function()
                 --calls CreateOBFS once combat ended and the names and spec icons are readable
                 private.Segments.WaitServerDropCombat() -- <- entry point
