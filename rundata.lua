@@ -131,11 +131,17 @@ function addon.CreateRunInfo(mythicPlusOverallSegment)
 				previousScore = currentScore
 			end
 
+            --the spec read from the spec icon at the end of the run comes first, the spec cache is only a fallback
+            local playerSpec = actorObject:Spec()
+            if (not playerSpec or playerSpec == 0) then
+                playerSpec = private.Details:GetSpecFromSerial(guid) or 0
+            end
+
             ---@type playerinfo
             local playerInfo = {
                 name = unitName,
                 class = actorObject:Class(),
-                spec = private.Details:GetSpecFromSerial(guid) or actorObject:Spec() or 0,
+                spec = playerSpec,
                 role = UnitGroupRolesAssigned(unitName) or "DAMAGER",
                 guid = guid,
                 loot = "",

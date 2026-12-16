@@ -745,7 +745,7 @@ private.Segments = {
                 actor.grupo = true
 
                 --the damage done row may have set the spec already
-                if not actor.spec then
+                if not actor.spec or actor.spec == 0 then
                     actor.spec = identity.specId
                 end
 
@@ -771,7 +771,7 @@ private.Segments = {
                 actor.grupo = true
 
                 --the damage done row may have set the spec already
-                if not actor.spec then
+                if not actor.spec or actor.spec == 0 then
                     actor.spec = identity.specId
                 end
 
